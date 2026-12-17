@@ -1103,7 +1103,7 @@ Vue 和 React；若以后存在明确的 React 团队或组件资产，再单独
 
 - `OpenWorkspace/` 使用 Astro 生成静态页面，可选 Node API 宿主加载工作区服务；
 - `Website/modules/tools/content/stock_analysis.html` 使用 HTML + ECharts 展示分析；
-- `Website/services/stock-analysis/index.mjs` 注册 `/api/stock/list`、`trend`、`report`，
+- `Website/modules/tools/content/stock_analysis/server/index.mjs` 注册 `/api/stock/list`、`trend`、`report`，
   通过子进程执行 `python -m tools.stock_advisor.web_api` 并读取 JSON；
 - `Trader/tools/stock_widget` 使用 PySide6，当前直接通过行情工厂获取报价。
 
@@ -1284,7 +1284,7 @@ CLI 若需保留“准备后分析”的便利，可在应用层显式组合用�
 ### 18.3 业务错误、部分结果与异常降级
 
 **现状证据：** Python 将业务失败写入 stdout JSON 并返回非零退出码，但
-[`runWebApi()`](../../Website/services/stock-analysis/index.mjs) 遇非零退出码先抛错，
+[`runWebApi()`](../../Website/modules/tools/content/stock_analysis/server/index.mjs) 遇非零退出码先抛错，
 没有解析该 JSON。宿主随后返回通用 500，丢失“未登记股票”“无行情”等业务原因。
 走势计算与报告部分分析还存在宽泛的 `except Exception`，将异常转换为中性值、
 基准概率或 `None`，可能混淆数据不足和程序错误。

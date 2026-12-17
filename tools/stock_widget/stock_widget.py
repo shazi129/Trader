@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QMenu
 from PySide6.QtCore import Qt, QTimer, QThread, Signal, QPoint
 from PySide6.QtGui import QFont, QAction, QCursor
 from quote_api import QuoteAPIFactory
+from tools.stock_widget.window_order import ensure_topmost
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -252,6 +253,7 @@ class StockWidget(QWidget):
         super().__init__()
         self.config = load_config()
         self._drag_pos = QPoint()
+        self._dragged = False
         self._fetching = False
         self._thread: Optional[FetchThread] = None
 
@@ -285,6 +287,13 @@ class StockWidget(QWidget):
         self.timer.timeout.connect(self._fetch)
         self.timer.start(self.config["refresh_interval"] * 1000)
         self._fetch()  # 立即拉一次
+
+    def _check_topmost(self):
+        if QApplication.platformName() != "windows":
+            return
+        if not self.isVisible() or self.isMinimized() or QApplication.activePopupWidget() is not None:
+            return
+        ensure_topmost(int(self.winId()))
 
     def _apply_style(self, color: str = "#cccccc"):
         """设置控件样式，颜色随涨跌变化"""
@@ -381,8 +390,12 @@ class StockWidget(QWidget):
         else:
             self.label.setText("--")
             self._apply_style("#cccccc")
-        # 自适应大小
+        # 初始占位符比实际报价窄。保持配置的角落对齐，避免报价和检测点越出屏幕。
+        old_size = self.size()
         self.adjustSize()
+        if not self._dragged and self.size() != old_size:
+            self._position_window()
+        self._check_topmost()
 
     def _on_thread_finished(self):
         """线程执行结束的兜底回调，无论成功失败都恢复 _fetching 标记。"""
@@ -405,6 +418,7 @@ class StockWidget(QWidget):
 
     def mouseMoveEvent(self, event):
         if event.buttons() & Qt.LeftButton:
+            self._dragged = True
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             event.accept()
 
