@@ -4,6 +4,8 @@ import argparse
 import os
 import sqlite3
 import sys
+import tempfile
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -34,7 +36,7 @@ ON CONFLICT(day, code, metric) DO UPDATE SET
     value=excluded.value, source=excluded.source, priority=excluded.priority,
     observed_at=excluded.observed_at
 WHERE excluded.priority > priority
-   OR (excluded.priority = priority AND excluded.observed_at >= observed_at)
+   OR (excluded.priority = priority AND excluded.observed_at > observed_at)
 """
 
 
@@ -194,24 +196,84 @@ def collect(db, count=None, *, now=None):
     return not issues
 
 
+def feature_storage():
+    return WEBSITE / "modules" / "tools" / "content" / "etf-flow" / "storage"
+
+
 def default_database():
     if storage := os.environ.get("OPENWORKSPACE_STORAGE_ROOT"):
         return Path(storage) / "etf-flow.sqlite"
-    local = WEBSITE / "modules" / "tools" / "content" / "etf-flow" / "storage" / "etf-flow.sqlite"
+    local = feature_storage() / "etf-flow.sqlite"
     legacy = WEBSITE / "storage" / "etf-flow.sqlite"
     return legacy if not local.exists() and legacy.exists() else local
 
 
+def merge_snapshot(db, snapshot):
+    """Bring Git history into the runtime DB before choosing the incremental interval."""
+    if not snapshot.is_file():
+        return
+    db.executescript(SCHEMA)
+    with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)) as shared:
+        with db:
+            # Existing sessions keep their own retry state, including completed repairs.
+            db.executemany("""INSERT OR IGNORE INTO pending_sessions
+                SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE day=?1)""",
+                shared.execute("SELECT day FROM pending_sessions"))
+            db.executemany("""INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(day)
+                DO UPDATE SET prev_day=excluded.prev_day WHERE sessions.prev_day IS NULL""",
+                shared.execute("SELECT day,prev_day,close FROM sessions"))
+            db.executemany(UPSERT, shared.execute(
+                "SELECT day,code,metric,value,source,priority,observed_at FROM observations"))
+
+
+def export_snapshot(db, snapshot, *, include_previous=False):
+    """Publish one complete SQLite image, including committed rows still in the WAL."""
+    tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if tables != {"sessions", "observations", "pending_sessions"}:
+        raise ValueError("请选择 ETF 采集器生成的数据库")
+    if not db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone():
+        raise ValueError("没有可导出的交易日")
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=snapshot.parent) as directory:
+        temp = Path(directory) / snapshot.name
+        with closing(sqlite3.connect(temp)) as backup:
+            db.backup(backup)
+            backup.execute("PRAGMA journal_mode=DELETE")
+            if include_previous:
+                merge_snapshot(backup, snapshot)
+            if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("ETF 数据快照校验失败")
+        os.replace(temp, snapshot)
+    print(f"已导出 ETF 数据快照 {snapshot}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="采集沪深300指数和四只ETF的盘后数据")
-    parser.add_argument("--days", type=int, help="手动回补最近 N 个交易日；默认空库取近 30 个自然日，已有数据按最新交易日增量更新")
-    parser.add_argument("--db", type=Path, default=default_database())
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--days", type=int, help="手动回补最近 N 个交易日；默认空库取近 30 个自然日，已有数据按最新交易日增量更新")
+    action.add_argument("--export-only", action="store_true", help="将现有 ETF 数据导出到 Website 仓库，不联网采集")
+    parser.add_argument("--db", type=Path, help="使用独立数据库，采集时跳过 Git 快照同步")
     args = parser.parse_args()
     if args.days is not None and not 1 <= args.days <= 500:
         parser.error("--days 必须在 1 到 500 之间")
-    args.db.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(args.db, timeout=15) as db:
-        return 0 if collect(db, args.days) else 1
+    database = args.db or default_database()
+    snapshot = feature_storage() / "etf-flow.snapshot.sqlite"
+    if database.resolve() == snapshot.resolve():
+        parser.error("请使用运行库路径，快照由采集器导出")
+    if args.export_only:
+        if not database.is_file():
+            parser.error(f"找不到运行库 {database}")
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            export_snapshot(db, snapshot, include_previous=True)
+        return 0
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database, timeout=15)) as db:
+        if args.db is None:
+            merge_snapshot(db, snapshot)
+        success = collect(db, args.days)
+        if success and os.name == "nt" and args.db is None:
+            export_snapshot(db, snapshot)
+        return 0 if success else 1
 
 
 if __name__ == "__main__":

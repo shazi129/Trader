@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import sys
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -65,6 +67,38 @@ def market(monkeypatch):
 def run(db, day, hour=16, count=None):
     now = datetime.fromisoformat(f"{day}T{hour:02}:00:00+08:00")
     assert collect.collect(db, count, now=now)
+
+
+def test_export_captures_wal_and_merge_respects_server_data(tmp_path, monkeypatch, market):
+    monkeypatch.setattr(collect, "WEBSITE", tmp_path)
+    monkeypatch.delenv("OPENWORKSPACE_STORAGE_ROOT", raising=False)
+    path = collect.default_database()
+    path.parent.mkdir(parents=True)
+    snapshot = path.with_name("etf-flow.snapshot.sqlite")
+    with closing(sqlite3.connect(path)) as local:
+        run(local, "2026-12-18", count=2)
+        with local:
+            local.execute("UPDATE observations SET value=950 WHERE code='159919' AND metric='shares'")
+        monkeypatch.setattr(sys, "argv", ["collect.py", "--export-only"])
+        assert collect.main() == 0
+    original = snapshot.read_bytes()
+    with closing(sqlite3.connect(snapshot)) as shared:
+        assert shared.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert shared.execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+    with closing(sqlite3.connect(":memory:")) as server:
+        run(server, "2026-12-21", count=1)
+        with server:
+            server.execute("UPDATE observations SET priority=0 WHERE code='159919' AND day='2026-12-18'")
+        collect.merge_snapshot(server, snapshot)
+        collect.merge_snapshot(server, snapshot)
+        assert server.execute("SELECT COUNT(*) FROM sessions").fetchone() == (3,)
+        assert server.execute("""SELECT day,value,priority FROM observations
+            WHERE code='159919' AND metric='shares' ORDER BY day""").fetchall() == [
+            ("2026-12-16", 950, 1), ("2026-12-17", 950, 1), ("2026-12-18", 950, 1), ("2026-12-21", 900, 1)]
+        assert server.execute("""SELECT observed_at FROM observations
+            WHERE code='510300' AND metric='shares' AND day='2026-12-18'""").fetchone()[0].startswith("2026-12-21")
+    assert snapshot.read_bytes() == original
 
 
 def test_empty_database_uses_30_calendar_days_and_only_baseline_shares(market):
