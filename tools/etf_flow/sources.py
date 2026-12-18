@@ -1,7 +1,7 @@
 """Public end-of-day inputs. Amounts are CNY, shares are fund units."""
 
 import math
-from datetime import timedelta
+from datetime import date, timedelta
 
 import requests
 
@@ -26,17 +26,35 @@ def get_json(url, params, referer):
     return response.json()
 
 
-def market_closes(days, now):
+def market_closes(start, end, limit):
+    """Fetch a bounded range, or the most recent bars when start is None."""
     register("CSI300", StockInfo("沪深300", "000300", StockMarket.SH, "2005-04-08"))
-    # At the morning retry the current session is still open.
-    end = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
-    end_day = end.isoformat()
-    quotes = SinaQuoteAPI().get_klines("CSI300", end_date=end_day, limit=days + 2)
+    params = dict(start_date=start, end_date=end.isoformat(), limit=limit)
+    quotes = SinaQuoteAPI().get_klines("CSI300", **params)
     by_day = {q.date: q for q in quotes}
-    if len(quotes) < days + 1 or (end.weekday() < 5 and end_day not in by_day):
-        for quote in TencentQuoteAPI().get_klines("CSI300", end_date=end_day, limit=days + 2):
+    incomplete = start not in by_day if start else len(quotes) < limit - 1
+    if incomplete or (end.weekday() < 5 and end.isoformat() not in by_day):
+        for quote in TencentQuoteAPI().get_klines("CSI300", **params):
             by_day.setdefault(quote.date, quote)
     return by_day
+
+
+def market_closes_since(start, end):
+    """Overlap on a known trading day so a provider's bar limit cannot skip a long outage."""
+    closes = {}
+    while start <= end:
+        through = min(start + timedelta(days=365), end)
+        batch = market_closes(start.isoformat(), through, (through - start).days + 1)
+        if start.isoformat() not in batch:
+            raise ValueError(f"指数行情未覆盖已有交易日 {start}")
+        closes.update(batch)
+        if through == end:
+            break
+        last = max(batch)
+        if last <= start.isoformat():
+            raise ValueError(f"指数行情在 {start} 后未返回历史数据")
+        start = date.fromisoformat(last)
+    return closes
 
 
 def latest_turnover(code):
