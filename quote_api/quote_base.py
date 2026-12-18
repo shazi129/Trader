@@ -38,6 +38,7 @@ class DailyQuote:
         self.name: str = ""          # 股票中文名/代码标识
         self.code: str = ""          # 交易所原始代码
         self.date: str = ""          # 日期, 格式: YYYY-MM-DD
+        self.quote_time: str = ""    # 实时快照的交易所本地时间（来源提供时）
         self.open: float = 0.0       # 开盘价
         self.close: float = 0.0      # 收盘价
         self.high: float = 0.0       # 最高价

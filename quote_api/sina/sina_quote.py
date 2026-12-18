@@ -353,6 +353,7 @@ class SinaQuoteAPI(QuoteAPI):
         q.volume = self._safe_float(fields[8])  # 已经是"股"
         q.turnover = self._safe_float(fields[9])
         q.date = self._normalize_sina_date(fields[30] if len(fields) > 30 else "")
+        q.quote_time = fields[31] if len(fields) > 31 else ""
         if q.close <= 0:
             return None
         return q
