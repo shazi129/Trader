@@ -1,6 +1,8 @@
 """Public end-of-day inputs. Amounts are CNY, shares are fund units."""
 
+import json
 import math
+import re
 from datetime import date, timedelta
 
 import requests
@@ -127,3 +129,21 @@ def shenzhen_shares(start, end):
         if page >= int(meta["pagecount"]):
             break
         page += 1
+
+
+def tracker_shenzhen_shares(days):
+    """The published chart stores each dated observation in units of 100 million shares."""
+    response = requests.get("https://brfg.github.io/etf-tracker/国家队站/", timeout=(5, 12))
+    response.raise_for_status()
+    match = re.search(rb"""<script\b[^>]*\sid=["']data-json["'][^>]*>(.*?)</script>""",
+                      response.content, re.DOTALL)
+    if not match:
+        raise ValueError("备用页面缺少份额数据")
+    snapshot = json.loads(match[1])
+    dates = snapshot["dates"]
+    shares = snapshot["series"]["159919"]["shares"]
+    if not dates or len(dates) != len(shares) or dates != sorted(set(dates)):
+        raise ValueError("备用来源的日期与份额序列不匹配")
+    for day, value in zip(dates, shares):
+        if day in days and value is not None:
+            yield day, "159919", "shares", round(number(value) * 100_000_000)

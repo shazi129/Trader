@@ -1102,7 +1102,7 @@ Vue 和 React；若以后存在明确的 React 团队或组件资产，再单独
 方案编写时的工作区已有以下接入路径，尚未部署本节描述的目标架构：
 
 - `OpenWorkspace/` 使用 Astro 生成静态页面，可选 Node API 宿主加载工作区服务；
-- `Website/modules/tools/content/stock_analysis.html` 使用 HTML + ECharts 展示分析；
+- `Website/modules/tools/content/stock_analysis/stock_analysis.html` 使用 HTML + ECharts 展示分析；
 - `Website/modules/tools/content/stock_analysis/server/index.mjs` 注册 `/api/stock/list`、`trend`、`report`，
   通过子进程执行 `python -m tools.stock_advisor.web_api` 并读取 JSON；
 - `Trader/tools/stock_widget` 使用 PySide6，当前直接通过行情工厂获取报价。
@@ -1323,7 +1323,7 @@ CLI 若需保留“准备后分析”的便利，可在应用层显式组合用�
 
 ### 18.5 前端状态、请求竞争与渲染分离
 
-**现状证据：** [`stock_analysis.html`](../../Website/modules/tools/content/stock_analysis.html)
+**现状证据：** [`stock_analysis.html`](../../Website/modules/tools/content/stock_analysis/stock_analysis.html)
 使用全局 `currentStock`、`currentSeries`，请求返回后没有检查是否仍对应当前选择。
 报告下载结束时也读取当前股票变量，因此请求乱序时可能覆盖新图表或产生错误文件名。
 这是代码路径支持的风险，具体交互表现需用可控响应顺序复现。

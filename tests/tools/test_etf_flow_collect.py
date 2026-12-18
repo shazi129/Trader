@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
@@ -5,6 +6,22 @@ from types import SimpleNamespace
 import pytest
 
 from tools.etf_flow import collect, sources
+
+
+def test_collector_prefers_configured_then_local_then_existing_legacy_database(tmp_path, monkeypatch):
+    monkeypatch.setattr(collect, "WEBSITE", tmp_path)
+    monkeypatch.delenv("OPENWORKSPACE_STORAGE_ROOT", raising=False)
+    local = tmp_path / "modules/tools/content/etf-flow/storage/etf-flow.sqlite"
+    legacy = tmp_path / "storage/etf-flow.sqlite"
+    assert collect.default_database() == local
+    legacy.parent.mkdir()
+    legacy.touch()
+    assert collect.default_database() == legacy
+    local.parent.mkdir(parents=True)
+    local.touch()
+    assert collect.default_database() == local
+    monkeypatch.setenv("OPENWORKSPACE_STORAGE_ROOT", str(tmp_path / "external"))
+    assert collect.default_database() == tmp_path / "external/etf-flow.sqlite"
 
 
 def trading_days(start, end):
@@ -40,6 +57,7 @@ def market(monkeypatch):
     monkeypatch.setattr(sources, "historical_turnover", lambda c, a, b: records(c, a, b, ["turnover"]))
     monkeypatch.setattr(sources, "fund_nav", lambda c, a, b: records(c, a, b, ["nav", "split"]))
     monkeypatch.setattr(sources, "shenzhen_shares", lambda a, b: records("159919", a, b, ["shares"]))
+    monkeypatch.setattr(sources, "tracker_shenzhen_shares", lambda days: [])
     monkeypatch.setattr(sources, "shanghai_shares", shanghai)
     return calls, unavailable
 
@@ -94,3 +112,67 @@ def test_explicit_day_count_backfills_and_long_gap_is_chunked(market):
     assert len(spans) == 2
     assert spans[0][1] == "2025-01-10" and spans[-1][-1] == "2026-12-18"
     assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == len(trading_days(date(2025, 1, 9), date(2026, 12, 18)))
+
+
+def test_shenzhen_reset_backfills_history_and_reconciles_after_recovery(market, monkeypatch, capsys):
+    db = sqlite3.connect(":memory:")
+    official = sources.shenzhen_shares
+    calls = []
+
+    def reset(start, end):
+        # The first page was received before the connection reset.
+        yield start, "159919", "shares", 901
+        raise ConnectionResetError("reset by peer")
+
+    def backup(days):
+        calls.append(days)
+        for day in days:
+            if day < "2026-12-18":
+                yield day, "159919", "shares", 10000
+
+    monkeypatch.setattr(sources, "shenzhen_shares", reset)
+    monkeypatch.setattr(sources, "tracker_shenzhen_shares", backup)
+    run(db, "2026-12-18", count=3)
+    log = capsys.readouterr()
+    assert "reset by peer" in log.err and "最近四只齐全：2026-12-17" in log.out
+    assert calls == [{"2026-12-16", "2026-12-17", "2026-12-18"}]
+    shares = """SELECT day,value,priority FROM observations
+        WHERE code='159919' AND metric='shares' ORDER BY day"""
+    assert db.execute(shares).fetchall() == [
+        ("2026-12-15", 901, 1), ("2026-12-16", 10000, 0), ("2026-12-17", 10000, 0)]
+
+    monkeypatch.setattr(sources, "shenzhen_shares", official)
+    run(db, "2026-12-21")
+    assert ("2026-12-17", 900, 1) in db.execute(shares).fetchall()
+    assert not db.execute("SELECT day FROM observations WHERE priority=0").fetchall()
+    assert not db.execute("SELECT day FROM pending_sessions").fetchall()
+    assert len(calls) == 1
+
+
+def test_shenzhen_outage_keeps_unfilled_history_pending(market, monkeypatch):
+    def offline(*args):
+        yield from ()
+        raise ConnectionResetError("reset")
+
+    db = sqlite3.connect(":memory:")
+    for source in ("shenzhen_shares", "tracker_shenzhen_shares"):
+        monkeypatch.setattr(sources, source, offline)
+    assert not collect.collect(db, 2, now=datetime.fromisoformat("2026-12-18T16:00:00+08:00"))
+    assert db.execute("SELECT count(*) FROM pending_sessions").fetchone() == (2,)
+    assert not db.execute("SELECT day FROM observations WHERE code='159919' AND metric='shares'").fetchall()
+
+
+def test_tracker_reads_only_requested_dated_shares(monkeypatch):
+    snapshot = {"dates": ["2026-12-15", "2026-12-16", "2026-12-17"],
+                "series": {"159919": {"shares": [197, None, 213.3832]}}}
+
+    def response(*args, **kwargs):
+        return SimpleNamespace(raise_for_status=lambda: None, content=(
+            '<script type="application/json" id="data-json">' + json.dumps(snapshot) + '</script>').encode())
+
+    monkeypatch.setattr(sources.requests, "get", response)
+    dates = {"2026-12-16", "2026-12-17", "2026-12-18"}
+    assert list(sources.tracker_shenzhen_shares(dates)) == [("2026-12-17", "159919", "shares", 21338320000)]
+    snapshot["dates"].pop()
+    with pytest.raises(ValueError, match="份额序列"):
+        list(sources.tracker_shenzhen_shares(dates))

@@ -16,7 +16,7 @@ else:
 
 
 BEIJING = timezone(timedelta(hours=8))
-DEFAULT_STORAGE = Path(__file__).resolve().parents[3] / "Website" / "storage"
+WEBSITE = Path(__file__).resolve().parents[3] / "Website"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     day TEXT PRIMARY KEY, prev_day TEXT, close REAL NOT NULL
@@ -93,14 +93,14 @@ def collect(db, count=None, *, now=None):
     known = {(d, c, m) for d, c, m in db.execute(
         "SELECT day,code,metric FROM observations WHERE day BETWEEN ? AND ?", (share_days[0], days[-1]))}
 
-    def ingest(source, records, priority=1):
+    def ingest(source, records, priority=1, *, errors=issues):
         batch = []
         try:
             for day, code, metric, value in records:
                 if day in previous or (metric == "shares" and day in share_days):
                     batch.append((day, code, metric, value, source, priority, stamp))
         except Exception as exc:
-            issues.append(f"{source}: {exc}")
+            errors.append(f"{source}: {exc}")
         with db:
             db.executemany(UPSERT, batch)
         known.update(row[:3] for row in batch)
@@ -133,8 +133,37 @@ def collect(db, count=None, *, now=None):
         for first, last in ranges(required([code], "nav")):
             ingest("天天基金单位净值", sources.fund_nav(code, first, last))
 
-    for first, last in ranges(required(["159919"], "shares")):
-        ingest("深交所基金规模", sources.shenzhen_shares(first, last))
+    def provisional_shenzhen_days():
+        return {row[0] for row in db.execute("""SELECT day FROM observations
+            WHERE code='159919' AND metric='shares' AND priority=0 AND day BETWEEN ? AND ?""",
+            (share_days[0], days[-1]))}
+
+    sz_needed = set(required(["159919"], "shares")) | provisional_shenzhen_days()
+    sz_errors = []
+    for first, last in ranges(sorted(sz_needed)):
+        ingest("深交所基金规模", sources.shenzhen_shares(first, last), errors=sz_errors)
+        if sz_errors:
+            break
+    provisional = provisional_shenzhen_days()
+    missing = {day for day in sz_needed if (day, "159919", "shares") not in known}
+    backup_errors = []
+    # An empty official report for today is ordinary after the close. Consult the
+    # mirror on source failure or for a historical gap, including provisional revisions.
+    today = now.date().isoformat()
+    if (missing or provisional) and (sz_errors or provisional or any(day < today for day in missing)):
+        ingest("ETF Tracker（万份精度）", sources.tracker_shenzhen_shares(missing | provisional),
+               priority=0, errors=backup_errors)
+        provisional = provisional_shenzhen_days()
+        if provisional:
+            print(f"嘉实 159919 有 {len(provisional)} 个交易日采用备用份额（精确到万份），下次重查深交所。")
+    if sz_errors or backup_errors:
+        errors = sz_errors + backup_errors
+        unresolved = {day for day in missing if (day, "159919", "shares") not in known}
+        if any(day < today for day in unresolved) or (unresolved and backup_errors):
+            issues.extend(errors)
+        else:
+            for error in errors:
+                print(f"提示：{error}", file=sys.stderr)
     sh_codes = [code for code in sources.FUNDS if code != "159919"]
     for day in reversed(required(sh_codes, "shares")):
         before = len(issues)
@@ -144,6 +173,7 @@ def collect(db, count=None, *, now=None):
 
     complete = [day for day in days
                 if has_fields(day, sources.FUNDS, ("shares", "nav", "split", "turnover"))
+                and day not in provisional and previous[day] not in provisional
                 and (not previous[day] or has_fields(previous[day], sources.FUNDS, ("shares",)))]
     with db:
         db.executemany("DELETE FROM pending_sessions WHERE day=?", [(day,) for day in complete])
@@ -152,15 +182,30 @@ def collect(db, count=None, *, now=None):
     latest = days[-1]
     for metric in ("turnover", "shares", "nav"):
         covered = sum((latest, code, metric) in known for code in sources.FUNDS)
-        print(f"{latest} {metric}: {covered}/4")
+        status = f"{latest} {metric}: {covered}/4"
+        if covered < len(sources.FUNDS):
+            last_full = db.execute("""SELECT o.day FROM observations o JOIN sessions s ON s.day=o.day
+                WHERE o.metric=? AND o.day<=? AND o.code IN (?,?,?,?)
+                GROUP BY o.day HAVING COUNT(*)=4 ORDER BY o.day DESC LIMIT 1""",
+                (metric, latest, *sources.FUNDS)).fetchone()
+            history = f"最近四只齐全：{last_full[0]}" if last_full else "库中暂无四只齐全的交易日"
+            status += f"（待补采，{history}）"
+        print(status)
     return not issues
+
+
+def default_database():
+    if storage := os.environ.get("OPENWORKSPACE_STORAGE_ROOT"):
+        return Path(storage) / "etf-flow.sqlite"
+    local = WEBSITE / "modules" / "tools" / "content" / "etf-flow" / "storage" / "etf-flow.sqlite"
+    legacy = WEBSITE / "storage" / "etf-flow.sqlite"
+    return legacy if not local.exists() and legacy.exists() else local
 
 
 def main():
     parser = argparse.ArgumentParser(description="采集沪深300指数和四只ETF的盘后数据")
     parser.add_argument("--days", type=int, help="手动回补最近 N 个交易日；默认空库取近 30 个自然日，已有数据按最新交易日增量更新")
-    storage = Path(os.environ.get("OPENWORKSPACE_STORAGE_ROOT") or DEFAULT_STORAGE)
-    parser.add_argument("--db", type=Path, default=storage / "etf-flow.sqlite")
+    parser.add_argument("--db", type=Path, default=default_database())
     args = parser.parse_args()
     if args.days is not None and not 1 <= args.days <= 500:
         parser.error("--days 必须在 1 到 500 之间")
