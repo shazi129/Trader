@@ -3,7 +3,7 @@
 import json
 import math
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -12,7 +12,47 @@ from quote_api.stock_meta import StockInfo, StockMarket, register
 from quote_api.tencent import TencentQuoteAPI
 
 
-FUNDS = {"510300": "华泰柏瑞", "510310": "易方达", "510330": "华夏", "159919": "嘉实"}
+FUNDS = {
+    "510300": "华泰柏瑞沪深300", "510310": "易方达沪深300", "510330": "华夏沪深300",
+    "159919": "嘉实沪深300", "510050": "华夏上证50", "510500": "南方中证500",
+    "512100": "南方中证1000", "159845": "华夏中证1000",
+    "159915": "易方达创业板", "588080": "易方达科创50",
+}
+SHENZHEN = tuple(code for code in FUNDS if code.startswith("159"))
+SHANGHAI = tuple(code for code in FUNDS if code not in SHENZHEN)
+
+
+def is_split(event):
+    return any(word in (event or "") for word in ("折算", "拆分", "合并", "分拆"))
+
+
+def historical_nav(code):
+    """Read the fund's daily unit NAV and events, never the cumulative NAV."""
+    response = requests.get(f"https://fund.eastmoney.com/pingzhongdata/{code}.js",
+                            headers={"Referer": "https://fund.eastmoney.com/"}, timeout=(5, 20))
+    response.raise_for_status()
+    match = re.search(r"var Data_netWorthTrend\s*=\s*(\[.*?\]);", response.content.decode(), re.S)
+    if not match:
+        raise ValueError(f"{code} 缺少历史单位净值")
+    beijing = timezone(timedelta(hours=8))
+    return {datetime.fromtimestamp(row["x"] / 1000, beijing).date().isoformat():
+            (number(row["y"]), int(is_split(row.get("unitMoney"))))
+            for row in json.loads(match[1])}
+
+
+def historical_shares():
+    """Unadjusted exchange shares from the public historical export."""
+    response = requests.get("https://hongligu.com/api/etf-observer/data", timeout=(5, 30))
+    response.raise_for_status()
+    records = {}
+    for row in response.json()["rows"]:
+        if row["code"] not in FUNDS or row["shares"] is None:
+            continue
+        key = (row["date"], row["code"])
+        if key in records:
+            raise ValueError(f"重复的份额记录 {key}")
+        records[key] = round(number(row["shares"]))
+    return records
 
 
 def number(raw, *, zero=False):
@@ -60,7 +100,7 @@ def market_closes_since(start, end):
 
 
 def latest_turnover(code):
-    market = StockMarket.SZ if code.startswith("159") else StockMarket.SH
+    market = StockMarket.SZ if code in SHENZHEN else StockMarket.SH
     register(code, StockInfo(FUNDS[code], code, market, ""))
     quote = SinaQuoteAPI().get_daily_quote(code)
     # A fallback K-line without an amount has turnover=0 in DailyQuote.
@@ -90,9 +130,7 @@ def fund_nav(code, start, end):
             raise ValueError("净值接口错误")
         rows = data["Data"]["LSJZList"]
         for row in rows:
-            event = str(row.get("FHSP") or "")
-            split = any(word in event for word in ("折算", "拆分", "合并", "分拆"))
-            yield row["FSRQ"], code, "split", int(split)
+            yield row["FSRQ"], code, "split", int(is_split(row.get("FHSP")))
             yield row["FSRQ"], code, "nav", number(row["DWJZ"])
         if page * 20 >= int(data["TotalCount"]):
             break
@@ -109,29 +147,29 @@ def shanghai_shares(day):
     }, "https://www.sse.com.cn/")
     for row in data["result"]:
         code = row["SEC_CODE"]
-        if code in FUNDS and code != "159919" and row["STAT_DATE"] == day:
+        if code in SHANGHAI and row["STAT_DATE"] == day:
             yield day, code, "shares", round(number(row["TOT_VOL"]) * 10000)
 
 
-def shenzhen_shares(start, end):
+def shenzhen_shares(code, start, end):
     page = 1
     while True:
         report = get_json("https://www.szse.cn/api/report/ShowReport/data", {
             "SHOWTYPE": "JSON", "CATALOGID": "scsj_fund_jjgm", "TABKEY": "tab1",
-            "txtStart": start, "txtEnd": end, "txtDm": "159919", "jjlb": "ETF", "PAGENO": page,
+            "txtStart": start, "txtEnd": end, "txtDm": code, "jjlb": "ETF", "PAGENO": page,
         }, "https://www.szse.cn/market/fund/volume/etf/index.html")[0]
         meta = report["metadata"]
         if int(meta["pageno"]) != page:
             raise ValueError("深交所返回的页码与请求不一致")
         for row in report["data"]:
-            if row["fund_code"] == "159919":
-                yield row["size_date"], "159919", "shares", round(number(row["current_size"]) * 10000)
+            if row["fund_code"] == code:
+                yield row["size_date"], code, "shares", round(number(row["current_size"]) * 10000)
         if page >= int(meta["pagecount"]):
             break
         page += 1
 
 
-def tracker_shenzhen_shares(days):
+def tracker_shenzhen_shares(needed):
     """The published chart stores each dated observation in units of 100 million shares."""
     response = requests.get("https://brfg.github.io/etf-tracker/国家队站/", timeout=(5, 12))
     response.raise_for_status()
@@ -141,9 +179,12 @@ def tracker_shenzhen_shares(days):
         raise ValueError("备用页面缺少份额数据")
     snapshot = json.loads(match[1])
     dates = snapshot["dates"]
-    shares = snapshot["series"]["159919"]["shares"]
-    if not dates or len(dates) != len(shares) or dates != sorted(set(dates)):
+    if not dates or dates != sorted(set(dates)):
         raise ValueError("备用来源的日期与份额序列不匹配")
-    for day, value in zip(dates, shares):
-        if day in days and value is not None:
-            yield day, "159919", "shares", round(number(value) * 100_000_000)
+    for code, days in needed.items():
+        shares = snapshot["series"].get(code, {}).get("shares", [])
+        if len(dates) != len(shares):
+            raise ValueError(f"{code} 备用来源的日期与份额序列不匹配")
+        for day, value in zip(dates, shares):
+            if day in days and value is not None:
+                yield day, code, "shares", round(number(value) * 100_000_000)
