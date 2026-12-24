@@ -4,33 +4,22 @@ import argparse
 import os
 import sqlite3
 import sys
-import tempfile
 import time
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 if __package__:
-    from . import sources
+    from . import sources, storage
 else:
     # Direct invocation from WorkSpace, alongside the existing -m entry point.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from tools.etf_flow import sources
+    from tools.etf_flow import sources, storage
 
 
 BEIJING = timezone(timedelta(hours=8))
-WEBSITE = Path(__file__).resolve().parents[3] / "Website"
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    day TEXT PRIMARY KEY, prev_day TEXT, close REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS observations (
-    day TEXT NOT NULL, code TEXT NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL,
-    source TEXT NOT NULL, priority INTEGER NOT NULL, observed_at TEXT NOT NULL,
-    PRIMARY KEY(day, code, metric)
-);
-CREATE TABLE IF NOT EXISTS pending_sessions (day TEXT PRIMARY KEY);
-"""
+TRADER = Path(__file__).resolve().parents[2]
+SCHEMA = storage.SCHEMA
 UPSERT = """
 INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(day, code, metric) DO UPDATE SET
@@ -125,14 +114,14 @@ def backfill(db, start, end, *, count=None):
         print(f"{code} 已核对 {len(days)} 个交易日")
 
     records.extend((*record, "基金份额折算或合并结果公告", 3, stamp) for record in announcements(days))
-    db.executescript(SCHEMA)
+    storage.prepare(db)
     with db:
         db.executemany("""INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(day)
             DO UPDATE SET prev_day=excluded.prev_day""",
             [(day, prev, closes[day].close) for day, prev in zip(days, [previous, *days])])
         db.executemany(UPSERT, records)
         # Keep provisional Shenzhen observations queued for the daily recheck.
-        pending = {row[0] for row in db.execute("""SELECT day FROM observations
+        pending = {row[0] for row in db.execute("""SELECT day FROM all_observations
             WHERE code LIKE '159%' AND metric='shares' AND priority=0 AND day BETWEEN ? AND ?""",
             (previous, days[-1]))}
         db.executemany("DELETE FROM pending_sessions WHERE day=?",
@@ -146,7 +135,7 @@ def sync_sessions(db, now, count, issues):
     today = now.date()
     end = today if now.hour >= 15 else today - timedelta(days=1)
     end_day = end.isoformat()
-    latest = db.execute("SELECT MAX(day) FROM sessions WHERE day <= ?", (end_day,)).fetchone()[0]
+    latest = db.execute("SELECT MAX(day) FROM all_sessions WHERE day <= ?", (end_day,)).fetchone()[0]
     start = latest or (today - timedelta(days=29)).isoformat()
     try:
         if latest and count is None:
@@ -163,7 +152,7 @@ def sync_sessions(db, now, count, issues):
         issues.append(f"指数行情: {exc}")
         closes = {}
         if count is not None:
-            start = db.execute("""SELECT MIN(day) FROM (SELECT day FROM sessions
+            start = db.execute("""SELECT MIN(day) FROM (SELECT day FROM all_sessions
                 WHERE day <= ? ORDER BY day DESC LIMIT ?)""", (end_day, count)).fetchone()[0] or start
 
     dates = sorted(closes)
@@ -176,9 +165,9 @@ def sync_sessions(db, now, count, issues):
         # Advance the index and mark the work in the same transaction. A partial run
         # must not lose unfinished fund data when MAX(sessions.day) moves forward.
         db.execute("""INSERT OR IGNORE INTO pending_sessions
-            SELECT day FROM sessions WHERE day BETWEEN ? AND ?""", (start, end_day))
+            SELECT day FROM all_sessions WHERE day BETWEEN ? AND ?""", (start, end_day))
     previous = dict(db.execute("""SELECT s.day,s.prev_day FROM pending_sessions p
-        JOIN sessions s ON s.day=p.day WHERE s.day <= ? ORDER BY s.day""", (end_day,)))
+        JOIN all_sessions s ON s.day=p.day WHERE s.day <= ? ORDER BY s.day""", (end_day,)))
     if not previous:
         raise RuntimeError("尚未获得区间内的沪深 300 交易日历。" + " ".join(issues))
     print(f"采集区间 {start} 至 {end_day}（北京时间）")
@@ -188,14 +177,14 @@ def sync_sessions(db, now, count, issues):
 def collect(db, count=None, *, now=None):
     now = datetime.now(BEIJING) if now is None else now.astimezone(BEIJING)
     stamp = now.isoformat(timespec="microseconds")
-    db.execute("PRAGMA journal_mode=WAL")
-    db.executescript(SCHEMA)
+    db.execute("PRAGMA main.journal_mode=WAL")
+    storage.prepare(db)
     issues = []
     start, previous = sync_sessions(db, now, count, issues)
     days = list(previous)
     share_days = sorted(set(days) | {day for day in previous.values() if day})
     known = {(d, c, m) for d, c, m in db.execute(
-        "SELECT day,code,metric FROM observations WHERE day BETWEEN ? AND ?", (share_days[0], days[-1]))}
+        "SELECT day,code,metric FROM all_observations WHERE day BETWEEN ? AND ?", (share_days[0], days[-1]))}
 
     def ingest(source, records, priority=1, *, errors=issues):
         batch = []
@@ -239,7 +228,7 @@ def collect(db, count=None, *, now=None):
             ingest("天天基金单位净值", sources.fund_nav(code, first, last))
 
     def provisional_shenzhen_days(code):
-        return {row[0] for row in db.execute("""SELECT day FROM observations
+        return {row[0] for row in db.execute("""SELECT day FROM all_observations
             WHERE code=? AND metric='shares' AND priority=0 AND day BETWEEN ? AND ?""",
             (code, share_days[0], days[-1]))}
 
@@ -299,7 +288,7 @@ def collect(db, count=None, *, now=None):
         status = f"{latest} {metric}: {covered}/{size}"
         if covered < size:
             params = ",".join("?" for _ in sources.FUNDS)
-            last_full = db.execute(f"""SELECT o.day FROM observations o JOIN sessions s ON s.day=o.day
+            last_full = db.execute(f"""SELECT o.day FROM all_observations o JOIN all_sessions s ON s.day=o.day
                 WHERE o.metric=? AND o.day<=? AND o.code IN ({params})
                 GROUP BY o.day HAVING COUNT(*)=? ORDER BY o.day DESC LIMIT 1""",
                 (metric, latest, *sources.FUNDS, size)).fetchone()
@@ -309,55 +298,8 @@ def collect(db, count=None, *, now=None):
     return not issues
 
 
-def feature_storage():
-    return WEBSITE / "modules" / "tools" / "content" / "etf-flow" / "storage"
-
-
 def default_database():
-    if storage := os.environ.get("OPENWORKSPACE_STORAGE_ROOT"):
-        return Path(storage) / "etf-flow.sqlite"
-    local = feature_storage() / "etf-flow.sqlite"
-    legacy = WEBSITE / "storage" / "etf-flow.sqlite"
-    return legacy if not local.exists() and legacy.exists() else local
-
-
-def merge_snapshot(db, snapshot):
-    """Bring Git history into the runtime DB before choosing the incremental interval."""
-    if not snapshot.is_file():
-        return
-    db.executescript(SCHEMA)
-    with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)) as shared:
-        with db:
-            # Existing sessions keep their own retry state, including completed repairs.
-            db.executemany("""INSERT OR IGNORE INTO pending_sessions
-                SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE day=?1)""",
-                shared.execute("SELECT day FROM pending_sessions"))
-            db.executemany("""INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(day)
-                DO UPDATE SET prev_day=excluded.prev_day WHERE sessions.prev_day IS NULL""",
-                shared.execute("SELECT day,prev_day,close FROM sessions"))
-            db.executemany(UPSERT, shared.execute(
-                "SELECT day,code,metric,value,source,priority,observed_at FROM observations"))
-
-
-def export_snapshot(db, snapshot, *, include_previous=False):
-    """Publish one complete SQLite image, including committed rows still in the WAL."""
-    tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if tables != {"sessions", "observations", "pending_sessions"}:
-        raise ValueError("请选择 ETF 采集器生成的数据库")
-    if not db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone():
-        raise ValueError("没有可导出的交易日")
-    snapshot.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=snapshot.parent) as directory:
-        temp = Path(directory) / snapshot.name
-        with closing(sqlite3.connect(temp)) as backup:
-            db.backup(backup)
-            backup.execute("PRAGMA journal_mode=DELETE")
-            if include_previous:
-                merge_snapshot(backup, snapshot)
-            if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                raise ValueError("ETF 数据快照校验失败")
-        os.replace(temp, snapshot)
-    print(f"已导出 ETF 数据快照 {snapshot}")
+    return storage.cache_path(TRADER)
 
 
 def main():
@@ -366,8 +308,8 @@ def main():
     action.add_argument("--days", type=int, help="手动回补最近 N 个交易日；默认空库取近 30 个自然日，已有数据按最新交易日增量更新")
     action.add_argument("--start", type=date.fromisoformat, help="按起始日期批量回补历史（YYYY-MM-DD）")
     parser.add_argument("--end", type=date.fromisoformat, help="批量回补的截止日期，默认至最近已收盘交易日")
-    action.add_argument("--export-only", action="store_true", help="将现有 ETF 数据导出到 Website 仓库，不联网采集")
-    parser.add_argument("--db", type=Path, help="使用独立数据库，采集时跳过 Git 快照同步")
+    action.add_argument("--migrate-only", action="store_true", help="迁移旧运行库并清理已同步数据，不联网")
+    parser.add_argument("--db", type=Path, help="独立测试库，跳过基础库与自动上传")
     args = parser.parse_args()
     now = datetime.now(BEIJING)
     closed = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
@@ -378,27 +320,29 @@ def main():
         parser.error("--end 需与 --start 一起使用")
     if args.start and not args.start <= end <= closed:
         parser.error("请检查起止日期，仅支持已收盘的日期")
-    database = args.db or default_database()
-    snapshot = feature_storage() / "etf-flow.snapshot.sqlite"
-    if database.resolve() == snapshot.resolve():
-        parser.error("请使用运行库路径，快照由采集器导出")
-    if args.export_only:
-        if not database.is_file():
-            parser.error(f"找不到运行库 {database}")
-        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            export_snapshot(db, snapshot, include_previous=True)
-        return 0
-    database.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(database, timeout=15)) as db:
-        if args.db is None:
-            merge_snapshot(db, snapshot)
+
+    def run(db):
         if args.start or (args.days and args.days > 500):
-            success = backfill(db, args.start, end, count=args.days)
-        else:
-            success = collect(db, args.days)
-        if success and os.name == "nt" and args.db is None:
-            export_snapshot(db, snapshot)
-        return 0 if success else 1
+            return backfill(db, args.start, end, count=args.days)
+        return collect(db, args.days)
+
+    if args.db is not None:
+        if args.migrate_only or args.db.resolve() in {(TRADER / storage.BASE).resolve(), default_database().resolve()}:
+            parser.error("--db 仅供独立数据库使用")
+        args.db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(args.db, timeout=15)) as db:
+            return 0 if run(db) else 1
+
+    with storage.workspace_lock(TRADER):
+        with storage.local_store(TRADER) as db:
+            if args.migrate_only:
+                return 0
+            success = run(db)
+        if os.environ.get("ETF_FLOW_AUTO_PUSH", "1") == "1" and (TRADER / storage.BASE).is_file():
+            from tools.etf_flow.merge_upload import publish
+            if publish(TRADER, threshold=int(os.environ.get("ETF_FLOW_MERGE_DAYS", "60"))):
+                return 1
+    return 0 if success else 1
 
 
 if __name__ == "__main__":

@@ -8,3 +8,7 @@ logs/
 # stock_advisor 自动生成的分析报告：保留目录（.gitkeep），忽略所有报告文件
 tools/stock_advisor/reports/*
 !tools/stock_advisor/reports/.gitkeep
+
+# ETF 仅同步基础库，忽略本地增量、临时数据库和日志。
+/tools/etf_flow/storage/*
+!/tools/etf_flow/storage/etf-flow.sqlite

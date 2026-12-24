@@ -38,6 +38,25 @@ tools                     CLI、桌面和 Web 适配器
 - [财报与基本面](docs/modules/financial_reports.md)
 - [SQLite 基础设施](docs/modules/infrastructure.md)
 
+## ETF 资金数据
+
+共享行情库仍在 `database/stock_data.db`。ETF 工具独立管理 [tools/etf_flow/storage/etf-flow.sqlite](tools/etf_flow/storage/etf-flow.sqlite)，基础库使用 DELETE 日志模式。采集器在同目录的 `etf-flow.cache.sqlite` 中以 WAL 模式写入新增、修订及待补采数据。Git 仅跟踪基础库。
+
+在 Trader 根目录运行以下命令。单独迁移和试合并均不联网。
+
+```sh
+python -m tools.etf_flow.collect --migrate-only
+python -m tools.etf_flow.merge_upload --dry-run
+```
+
+首次创建增量库时，依次查找原有 `OPENWORKSPACE_STORAGE_ROOT`、相邻 Website 的 `modules/tools/content/etf-flow/storage/` 和 `storage/`。使用首个包含旧库的目录，优先导入增量库，其次导入旧运行库。导入会保留原文件，并清除新库中与基础库重复的行。无旧库时可直接独立采集。
+
+运行 `python -m tools.etf_flow.collect` 进行增量采集。默认满 60 个不同的增量交易日自动合并上传到 `origin/master`，包括历史修订，排除待补采日期和仅用于计算的前一日。可设置 `ETF_FLOW_MERGE_DAYS` 调整阈值，或用 `ETF_FLOW_AUTO_PUSH=0` 关闭自动上传。独立测试库 `--db` 不参与同步。
+
+手动执行 `python -m tools.etf_flow.merge_upload` 默认从 1 个交易日起合并，也可指定 `--threshold 60`。脚本获取远端最新基础库，逐项校验日期、基金、指标和数值，合法的本地修订覆盖对应冲突。新交易日须满足日期衔接、十只基金指标及折算信息齐全。校验无法核实行情真伪。异常数据和待补采日期保留在本机。
+
+上传需要 Git 提交身份及推送权限。当前检出须在 master 或可快进至远端 master 的分离 HEAD，基础库须无未提交的修改。脚本只提交基础库，确认远端已更新且本地快进成功后才清理对应增量。失败时可再次执行。
+
 ## 从基础 K 线到分析结果
 
 ```text

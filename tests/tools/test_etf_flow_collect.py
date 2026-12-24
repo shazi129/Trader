@@ -7,23 +7,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.etf_flow import collect, sources
+from tools.etf_flow import collect, sources, storage
 
 
-def test_collector_prefers_configured_then_local_then_existing_legacy_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(collect, "WEBSITE", tmp_path)
+def test_collector_owns_delta_independent_of_website_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr(collect, "TRADER", tmp_path)
     monkeypatch.delenv("OPENWORKSPACE_STORAGE_ROOT", raising=False)
-    local = tmp_path / "modules/tools/content/etf-flow/storage/etf-flow.sqlite"
-    legacy = tmp_path / "storage/etf-flow.sqlite"
-    assert collect.default_database() == local
-    legacy.parent.mkdir()
-    legacy.touch()
-    assert collect.default_database() == legacy
-    local.parent.mkdir(parents=True)
-    local.touch()
-    assert collect.default_database() == local
+    assert collect.default_database() == tmp_path / storage.STORAGE / storage.CACHE
     monkeypatch.setenv("OPENWORKSPACE_STORAGE_ROOT", str(tmp_path / "external"))
-    assert collect.default_database() == tmp_path / "external/etf-flow.sqlite"
+    assert collect.default_database() == tmp_path / "tools/etf_flow/storage/etf-flow.cache.sqlite"
 
 
 def trading_days(start, end):
@@ -68,36 +60,37 @@ def run(db, day, hour=16, count=None):
     assert collect.collect(db, count, now=now)
 
 
-def test_export_captures_wal_and_merge_respects_server_data(tmp_path, monkeypatch, market):
-    monkeypatch.setattr(collect, "WEBSITE", tmp_path)
+def test_migrate_runtime_keeps_changes_and_collects_across_base_boundary(tmp_path, monkeypatch, market):
+    trader = tmp_path / "Trader"
+    monkeypatch.setattr(collect, "TRADER", trader)
     monkeypatch.delenv("OPENWORKSPACE_STORAGE_ROOT", raising=False)
-    path = collect.default_database()
-    path.parent.mkdir(parents=True)
-    snapshot = path.with_name("etf-flow.snapshot.sqlite")
-    with closing(sqlite3.connect(path)) as local:
+    base = trader / storage.BASE
+    base.parent.mkdir(parents=True)
+    old = tmp_path / "Website" / storage.LEGACY_STORAGE / "etf-flow.sqlite"
+    old.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(old)) as local, closing(sqlite3.connect(base)) as shared:
         run(local, "2026-12-18", count=2)
+        local.backup(shared)
+        shared.execute("PRAGMA journal_mode=DELETE")
         with local:
-            local.execute("UPDATE observations SET value=950 WHERE code='159919' AND metric='shares'")
-        monkeypatch.setattr(sys, "argv", ["collect.py", "--export-only"])
-        assert collect.main() == 0
-    original = snapshot.read_bytes()
-    with closing(sqlite3.connect(snapshot)) as shared:
-        assert shared.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-        assert shared.execute("PRAGMA quick_check").fetchone() == ("ok",)
-
-    with closing(sqlite3.connect(":memory:")) as server:
-        run(server, "2026-12-21", count=1)
-        with server:
-            server.execute("UPDATE observations SET priority=0 WHERE code='159919' AND day='2026-12-18'")
-        collect.merge_snapshot(server, snapshot)
-        collect.merge_snapshot(server, snapshot)
-        assert server.execute("SELECT COUNT(*) FROM sessions").fetchone() == (3,)
-        assert server.execute("""SELECT day,value,priority FROM observations
-            WHERE code='159919' AND metric='shares' ORDER BY day""").fetchall() == [
-            ("2026-12-16", 950, 1), ("2026-12-17", 950, 1), ("2026-12-18", 950, 1), ("2026-12-21", 900, 1)]
-        assert server.execute("""SELECT observed_at FROM observations
-            WHERE code='510300' AND metric='shares' AND day='2026-12-18'""").fetchone()[0].startswith("2026-12-21")
-    assert snapshot.read_bytes() == original
+            local.execute("UPDATE observations SET value=950 WHERE day='2026-12-17' AND code='159919' AND metric='shares'")
+    original = base.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["collect.py", "--migrate-only"])
+    assert collect.main() == 0
+    assert old.exists()
+    assert collect.main() == 0
+    with storage.local_store(trader) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0
+        assert db.execute("SELECT value FROM observations").fetchall() == [(950,)]
+        assert db.execute("SELECT count(*) FROM all_sessions").fetchone()[0] == 2
+        market[0].clear()
+        run(db, "2026-12-21")
+        assert market[0][0][1] == "2026-12-18"
+    with storage.local_store(trader) as db:
+        assert db.execute("SELECT day,prev_day FROM sessions").fetchall() == [("2026-12-21", "2026-12-18")]
+        assert db.execute("SELECT count(*) FROM observations").fetchone()[0] == 41
+        assert db.execute("SELECT count(*) FROM all_observations").fetchone()[0] == 140
+    assert base.read_bytes() == original
 
 
 def test_empty_database_uses_30_calendar_days_and_baseline_assets(market):
