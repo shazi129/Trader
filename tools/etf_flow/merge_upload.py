@@ -89,7 +89,16 @@ def merge_into(base, cache):
     preceding = {prev for prev, _ in calendar.values()}
     for row in cache.execute("SELECT * FROM observations"):
         day, code, metric = row[:3]
+        if metric == "shares" and row[4] == storage.TRACKER:
+            if day not in pending:
+                reject(f"{day} {code} 备用份额待复核")
+            continue
         if valid_observation(row):
+            if metric == "shares" and row[4] == storage.HONGLIGU and base.execute(
+                "SELECT 1 FROM observations WHERE day=? AND code=? AND metric='shares' AND priority>?",
+                (day, code, row[5]),
+            ).fetchone():
+                continue
             changes[day][code, metric] = row
         else:
             reject(f"{day} {code} {metric} 数值或元数据无效")

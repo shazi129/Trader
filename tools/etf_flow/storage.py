@@ -11,6 +11,11 @@ STORAGE = Path("tools/etf_flow/storage")
 LEGACY_STORAGE = Path("modules/tools/content/etf-flow/storage")
 BASE = STORAGE / "etf-flow.sqlite"
 CACHE = "etf-flow.cache.sqlite"
+# Keep the priorities already published in the base (exchange 1, Hongligu -1).
+HONGLIGU = "红利谷（交易所历史份额）"
+TRACKER = "ETF Tracker（万份精度）"
+HONGLIGU_PRIORITY = -1
+TRACKER_PRIORITY = -2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -88,6 +93,11 @@ def migrate(trader):
 def prepare(db):
     """Compose read-only views without copying the base into the local database."""
     db.executescript(SCHEMA)
+    # Earlier collectors assigned 0 to rounded Tracker values. Demote those
+    # private observations so an exact share count can replace them.
+    with db:
+        db.execute("""UPDATE main.observations SET priority=?
+            WHERE metric='shares' AND source=? AND priority=0""", (TRACKER_PRIORITY, TRACKER))
     if not any(row[1] == "base" for row in db.execute("PRAGMA database_list")):
         db.executescript("""
             CREATE TEMP VIEW IF NOT EXISTS all_sessions AS SELECT * FROM main.sessions;
@@ -123,8 +133,10 @@ def compact(db):
         db.execute("""DELETE FROM observations AS o WHERE EXISTS (
             SELECT 1 FROM base.observations b
             WHERE o.day=b.day AND o.code=b.code AND o.metric=b.metric
-            AND o.value=b.value AND o.priority<=b.priority AND
-                (o.priority<b.priority OR o.source=b.source))""")
+            AND ((o.value=b.value AND o.priority<=b.priority AND
+                (o.priority<b.priority OR o.source=b.source))
+                OR (o.metric='shares' AND o.source IN (?,?) AND o.priority<b.priority)))""",
+            (HONGLIGU, TRACKER))
         db.execute("""DELETE FROM sessions AS s WHERE EXISTS (
             SELECT 1 FROM base.sessions b WHERE s.day=b.day AND s.close=b.close
             AND (s.prev_day IS NULL OR s.prev_day=b.prev_day))""")

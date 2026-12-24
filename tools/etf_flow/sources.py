@@ -40,7 +40,7 @@ def historical_nav(code):
             for row in json.loads(match[1])}
 
 
-def historical_shares():
+def historical_shares(needed=None):
     """Unadjusted exchange shares from the public historical export."""
     response = requests.get("https://hongligu.com/api/etf-observer/data", timeout=(5, 30))
     response.raise_for_status()
@@ -49,10 +49,22 @@ def historical_shares():
         if row["code"] not in FUNDS or row["shares"] is None:
             continue
         key = (row["date"], row["code"])
+        if needed is not None and key not in needed:
+            continue
         if key in records:
             raise ValueError(f"重复的份额记录 {key}")
-        records[key] = round(number(row["shares"]))
+        value = number(row["shares"])
+        # The export sometimes encodes an integer as e.g. 62347243999.99999.
+        if not 1 <= value <= 2**53 - 1 or abs(value - round(value)) > 0.001:
+            raise ValueError(f"无效份额 {key}: {value}")
+        records[key] = round(value)
     return records
+
+
+def hongligu_shares(needed):
+    """One shared export for both exchanges, filtered to missing code/date pairs."""
+    for (day, code), value in historical_shares(needed).items():
+        yield day, code, "shares", value
 
 
 def number(raw, *, zero=False):

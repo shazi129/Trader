@@ -51,9 +51,11 @@ python -m tools.etf_flow.merge_upload --dry-run
 
 首次创建增量库时，依次查找原有 `OPENWORKSPACE_STORAGE_ROOT`、相邻 Website 的 `modules/tools/content/etf-flow/storage/` 和 `storage/`。使用首个包含旧库的目录，优先导入增量库，其次导入旧运行库。导入会保留原文件，并清除新库中与基础库重复的行。无旧库时可直接独立采集。
 
-运行 `python -m tools.etf_flow.collect` 进行增量采集。默认满 60 个不同的增量交易日自动合并上传到 `origin/master`，包括历史修订，排除待补采日期和仅用于计算的前一日。可设置 `ETF_FLOW_MERGE_DAYS` 调整阈值，或用 `ETF_FLOW_AUTO_PUSH=0` 关闭自动上传。独立测试库 `--db` 不参与同步。
+运行 `python -m tools.etf_flow.collect` 进行增量采集。沪深十只 ETF 的份额先查两库，只请求缺失或待复核的记录。优先取交易所数据，失败或缺失时每轮最多调用一次[红利谷原始份额接口](https://hongligu.com/api/etf-observer/data)，按日期和基金代码补齐。深市仍缺失时沿用 ETF Tracker 的万份精度估算，保留待补采标记，后续用交易所或红利谷的份额替换。红利谷的份额可合并，Tracker 的临时估算只留在本机。
 
-手动执行 `python -m tools.etf_flow.merge_upload` 默认从 1 个交易日起合并，也可指定 `--threshold 60`。脚本获取远端最新基础库，逐项校验日期、基金、指标和数值，合法的本地修订覆盖对应冲突。新交易日须满足日期衔接、十只基金指标及折算信息齐全。校验无法核实行情真伪。异常数据和待补采日期保留在本机。
+默认满 60 个不同的增量交易日自动合并上传到 `origin/master`，包括历史修订，排除待补采日期和仅用于计算的前一日。可设置 `ETF_FLOW_MERGE_DAYS` 调整阈值，或用 `ETF_FLOW_AUTO_PUSH=0` 关闭自动上传。独立测试库 `--db` 不参与同步。
+
+手动执行 `python -m tools.etf_flow.merge_upload` 默认从 1 个交易日起合并，也可指定 `--threshold 60`。脚本获取远端最新基础库，逐项校验日期、基金、指标和数值，合法的本地修订覆盖对应冲突。份额冲突优先保留交易所数据。新交易日须满足日期衔接、十只基金指标及折算信息齐全。校验无法核实行情真伪。异常数据和待补采日期保留在本机。
 
 上传需要 Git 提交身份及推送权限。当前检出须在 master 或可快进至远端 master 的分离 HEAD，基础库须无未提交的修改。脚本只提交基础库，确认远端已更新且本地快进成功后才清理对应增量。失败时可再次执行。
 

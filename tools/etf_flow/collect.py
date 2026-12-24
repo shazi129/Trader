@@ -102,8 +102,7 @@ def backfill(db, start, end, *, count=None):
         for day in [previous, *days]:
             if (day, code) not in shares or day not in nav:
                 raise ValueError(f"{day} {code} 缺少份额或单位净值，未写入历史")
-            # Exchange reports and the normal daily collector always take precedence.
-            records.append((day, code, "shares", shares[day, code], "红利谷（交易所历史份额）", -1, stamp))
+            records.append((day, code, "shares", shares[day, code], storage.HONGLIGU, storage.HONGLIGU_PRIORITY, stamp))
             value, split = nav[day]
             records.append((day, code, "nav", value, "天天基金历史单位净值", 0, stamp))
             if day == previous:
@@ -122,8 +121,8 @@ def backfill(db, start, end, *, count=None):
         db.executemany(UPSERT, records)
         # Keep provisional Shenzhen observations queued for the daily recheck.
         pending = {row[0] for row in db.execute("""SELECT day FROM all_observations
-            WHERE code LIKE '159%' AND metric='shares' AND priority=0 AND day BETWEEN ? AND ?""",
-            (previous, days[-1]))}
+            WHERE metric='shares' AND source=? AND day BETWEEN ? AND ?""",
+            (storage.TRACKER, previous, days[-1]))}
         db.executemany("DELETE FROM pending_sessions WHERE day=?",
                        [(day,) for day, prev in zip(days, [previous, *days])
                         if day not in pending and prev not in pending])
@@ -174,6 +173,76 @@ def sync_sessions(db, now, count, issues):
     return start, previous
 
 
+def collect_shares(db, share_days, ranges, stamp, known, today, issues):
+    """Fill only missing shares and upgrade the local rounded estimates."""
+    needed = {(day, code) for day in share_days for code in sources.FUNDS
+              if (day, code, "shares") not in known}
+    needed.update((day, code) for day, code in db.execute("""
+        SELECT day,code FROM all_observations
+        WHERE metric='shares' AND source=? AND day BETWEEN ? AND ?""",
+        (storage.TRACKER, share_days[0], share_days[-1]))
+        if day in share_days and code in sources.FUNDS)
+    errors = []
+
+    def fetch(source, priority, requested, provider, *args):
+        batch = []
+        try:
+            for day, code, metric, value in provider(*args):
+                if metric == "shares" and (day, code) in requested:
+                    batch.append((day, code, metric, value, source, priority, stamp))
+        except Exception as exc:
+            # Preserve any complete pages received before a connection failure.
+            dates = sorted(d for d, _ in requested)
+            codes = ",".join(sorted({c for _, c in requested}))
+            errors.append(f"{source} {codes} {dates[0]} 至 {dates[-1]}: {exc}")
+        with db:
+            db.executemany(UPSERT, batch)
+        known.update(row[:3] for row in batch)
+        needed.difference_update(row[:2] for row in batch)
+        return len(batch)
+
+    for code in sources.SHENZHEN:
+        missing = sorted(day for day, fund in needed if fund == code)
+        for first, last in reversed(list(ranges(missing))):
+            requested = {(day, code) for day in missing if first <= day <= last}
+            before = len(errors)
+            fetch("深交所基金规模", 1, requested, sources.shenzhen_shares, code, first, last)
+            if len(errors) > before:
+                break
+    for day in sorted({d for d, c in needed if c in sources.SHANGHAI}, reverse=True):
+        requested = {(day, c) for c in sources.SHANGHAI if (day, c) in needed}
+        before = len(errors)
+        fetch("上交所基金规模", 1, requested, sources.shanghai_shares, day)
+        if len(errors) > before:
+            break
+
+    if needed:
+        requested = needed.copy()
+        filled = fetch(storage.HONGLIGU, storage.HONGLIGU_PRIORITY, requested,
+                       sources.hongligu_shares, requested)
+        if filled:
+            print(f"红利谷已补齐 {filled} 条交易所份额。")
+
+    # Keep the existing Shenzhen-only mirror as the last, provisional fallback.
+    fallback = {}
+    for day, code in needed:
+        if code in sources.SHENZHEN and (day, code, "shares") not in known:
+            fallback.setdefault(code, set()).add(day)
+    provisional = {day for day, code in needed if (day, code, "shares") in known}
+    if fallback:
+        requested = {(d, c) for c, dates in fallback.items() for d in dates}
+        fetch(storage.TRACKER, storage.TRACKER_PRIORITY, requested, sources.tracker_shenzhen_shares, fallback)
+        provisional.update(day for day, code in requested if (day, code, "shares") in known)
+    if provisional:
+        print(f"{len(provisional)} 个交易日含万份精度的临时份额，下次采集继续复核。")
+    if any(day < today and (day, code, "shares") not in known for day, code in needed):
+        issues.extend(errors)
+    else:
+        for error in errors:
+            print(f"提示：{error}", file=sys.stderr)
+    return provisional
+
+
 def collect(db, count=None, *, now=None):
     now = datetime.now(BEIJING) if now is None else now.astimezone(BEIJING)
     stamp = now.isoformat(timespec="microseconds")
@@ -186,14 +255,14 @@ def collect(db, count=None, *, now=None):
     known = {(d, c, m) for d, c, m in db.execute(
         "SELECT day,code,metric FROM all_observations WHERE day BETWEEN ? AND ?", (share_days[0], days[-1]))}
 
-    def ingest(source, records, priority=1, *, errors=issues):
+    def ingest(source, records, priority=1):
         batch = []
         try:
             for day, code, metric, value in records:
-                if day in previous or (metric in ("shares", "nav") and day in share_days):
+                if day in previous or (metric == "nav" and day in share_days):
                     batch.append((day, code, metric, value, source, priority, stamp))
         except Exception as exc:
-            errors.append(f"{source}: {exc}")
+            issues.append(f"{source}: {exc}")
         with db:
             db.executemany(UPSERT, batch)
         known.update(row[:3] for row in batch)
@@ -202,7 +271,7 @@ def collect(db, count=None, *, now=None):
         return all((day, code, field) in known for code in codes for field in fields)
 
     def required(codes, metric):
-        candidates = share_days if metric in ("shares", "nav") else days
+        candidates = share_days if metric == "nav" else days
         return [day for day in candidates
                 if (day in previous and day >= start) or not has_fields(day, codes, (metric,))
                 or (metric == "nav" and day in previous and not has_fields(day, codes, ("split",)))]
@@ -227,52 +296,7 @@ def collect(db, count=None, *, now=None):
         for first, last in ranges(required([code], "nav")):
             ingest("天天基金单位净值", sources.fund_nav(code, first, last))
 
-    def provisional_shenzhen_days(code):
-        return {row[0] for row in db.execute("""SELECT day FROM all_observations
-            WHERE code=? AND metric='shares' AND priority=0 AND day BETWEEN ? AND ?""",
-            (code, share_days[0], days[-1]))}
-
-    # Retry each Shenzhen fund separately. Only request its own missing or provisional
-    # dates from the mirror, using one shared download for all three funds.
-    today = now.date().isoformat()
-    fallback, sz_errors = {}, []
-    for code in sources.SHENZHEN:
-        needed = set(required([code], "shares")) | provisional_shenzhen_days(code)
-        errors = []
-        for first, last in ranges(sorted(needed)):
-            ingest("深交所基金规模", sources.shenzhen_shares(code, first, last), errors=errors)
-            if errors:
-                break
-        sz_errors.extend(f"{code} {err}" for err in errors)
-        missing = {day for day in needed if (day, code, "shares") not in known}
-        retry = provisional_shenzhen_days(code)
-        if retry or (missing and (errors or min(missing) < today)):
-            fallback[code] = missing | retry
-    backup_errors = []
-    if fallback:
-        ingest("ETF Tracker（万份精度）", sources.tracker_shenzhen_shares(fallback),
-               priority=0, errors=backup_errors)
-    provisional = set()
-    for code in sources.SHENZHEN:
-        retry = provisional_shenzhen_days(code)
-        provisional.update(retry)
-        if retry:
-            print(f"{code} 有 {len(retry)} 个交易日采用备用份额（精确到万份），下次重查深交所。")
-    if sz_errors or backup_errors:
-        errors = sz_errors + backup_errors
-        unresolved = {day for code, required_days in fallback.items() for day in required_days
-                      if (day, code, "shares") not in known}
-        if any(day < today for day in unresolved) or (unresolved and backup_errors):
-            issues.extend(errors)
-        else:
-            for error in errors:
-                print(f"提示：{error}", file=sys.stderr)
-    for day in reversed(required(sources.SHANGHAI, "shares")):
-        before = len(issues)
-        ingest("上交所基金规模", sources.shanghai_shares(day))
-        if len(issues) > before:
-            break  # A failed connection should not be repeated for every historical day.
-
+    provisional = collect_shares(db, share_days, ranges, stamp, known, now.date().isoformat(), issues)
     complete = [day for day in days
                 if has_fields(day, sources.FUNDS, ("shares", "nav", "split", "turnover"))
                 and day not in provisional and previous[day] not in provisional

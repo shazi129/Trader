@@ -226,6 +226,26 @@ def test_invalid_price_and_incomplete_session_do_not_upload(checkout):
     assert git(remote, "rev-parse", "HEAD") == head
 
 
+def test_remote_exchange_beats_local_hongligu_but_new_day_can_use_it(checkout, tmp_path):
+    trader, remote = checkout
+    other = tmp_path / "other"
+    git(tmp_path, "clone", str(remote), str(other))
+    with closing(sqlite3.connect(other / storage.BASE)) as db, db:
+        add_day(db, NEXT, DAY)
+        db.execute("DELETE FROM observations WHERE day=? AND code='159845' AND metric='shares'", (NEXT,))
+    git(other, "commit", "-am", "partial exchange update")
+    git(other, "push")
+    with storage.local_store(trader) as db, db:
+        db.execute("""UPDATE observations SET value=321, source=?, priority=?
+                      WHERE day=? AND metric='shares'""", (storage.HONGLIGU, storage.HONGLIGU_PRIORITY, NEXT))
+    assert merge.publish(trader) == 0
+    with storage.local_store(trader) as db:
+        shares = dict(db.execute("SELECT code,value FROM base.observations WHERE day=? AND metric='shares'", (NEXT,)))
+        assert shares["159919"] == 100
+        assert shares["159845"] == 321
+        assert db.execute("SELECT count(*) FROM observations").fetchone() == (0,)
+
+
 @pytest.mark.parametrize("key,value", [("shares", -1), ("nav", float("inf")), ("split", 2),
                                       ("turnover", -1), ("unknown", 4), ("shares", 1.5)])
 def test_invalid_values(key, value):

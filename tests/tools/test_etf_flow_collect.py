@@ -50,6 +50,7 @@ def market(monkeypatch):
     monkeypatch.setattr(sources, "historical_turnover", lambda c, a, b: records(c, a, b, ["turnover"]))
     monkeypatch.setattr(sources, "fund_nav", lambda c, a, b: records(c, a, b, ["nav", "split"]))
     monkeypatch.setattr(sources, "shenzhen_shares", lambda code, a, b: records(code, a, b, ["shares"]))
+    monkeypatch.setattr(sources, "historical_shares", lambda needed: {})
     monkeypatch.setattr(sources, "tracker_shenzhen_shares", lambda days: [])
     monkeypatch.setattr(sources, "shanghai_shares", shanghai)
     return calls, unavailable
@@ -114,7 +115,8 @@ def test_incremental_includes_latest_and_retries_only_unfinished_history(market)
     run(db, "2026-12-21", hour=7)
     assert calls[0] == ("index", "2026-12-18", "2026-12-20")
     assert ("159919", "shares", "2026-12-10", "2026-12-10") in calls
-    assert ("159919", "shares", "2026-12-18", "2026-12-18") in calls
+    assert [row for row in calls if row[1] == "shares"] == [
+        ("159919", "shares", "2026-12-10", "2026-12-10")]
     assert not db.execute("SELECT * FROM pending_sessions").fetchall()
     calls.clear()
     run(db, "2026-12-21")
@@ -125,6 +127,7 @@ def test_incremental_includes_latest_and_retries_only_unfinished_history(market)
     calls.clear()
     run(db, "2026-12-21")
     assert calls[0] == ("index", "2026-12-21", "2026-12-21")
+    assert not [row for row in calls if row[1] == "shares"]
     assert db.execute("SELECT count(*) FROM observations").fetchone() == size
 
 
@@ -169,12 +172,12 @@ def test_shenzhen_reset_backfills_history_and_reconciles_after_recovery(market, 
     shares = """SELECT day,value,priority FROM observations
         WHERE code='159919' AND metric='shares' ORDER BY day"""
     assert db.execute(shares).fetchall() == [
-        ("2026-12-15", 901, 1), ("2026-12-16", 10000, 0), ("2026-12-17", 10000, 0)]
+        ("2026-12-15", 901, 1), ("2026-12-16", 10000, -2), ("2026-12-17", 10000, -2)]
 
     monkeypatch.setattr(sources, "shenzhen_shares", official)
     run(db, "2026-12-21")
     assert ("2026-12-17", 900, 1) in db.execute(shares).fetchall()
-    assert not db.execute("SELECT day FROM observations WHERE priority=0").fetchall()
+    assert not db.execute("SELECT day FROM observations WHERE priority=-2").fetchall()
     assert not db.execute("SELECT day FROM pending_sessions").fetchall()
     assert len(calls) == 1
 
@@ -190,6 +193,79 @@ def test_shenzhen_outage_keeps_unfilled_history_pending(market, monkeypatch):
     assert not collect.collect(db, 2, now=datetime.fromisoformat("2026-12-18T16:00:00+08:00"))
     assert db.execute("SELECT count(*) FROM pending_sessions").fetchone() == (2,)
     assert not db.execute("SELECT day FROM observations WHERE code='159919' AND metric='shares'").fetchall()
+
+
+def test_one_hongligu_request_fills_both_markets_without_overwriting_exchange(market, monkeypatch):
+    db = sqlite3.connect(":memory:")
+    day = "2026-12-18"
+    calls, missing = market
+    missing.update({(day, "159919", "shares"), (day, "510300", "shares")})
+    downloads = []
+
+    def export(needed):
+        downloads.append(needed)
+        return {(day, "159919"): 21285216600, (day, "510300"): 321,
+                (day, "159845"): 654, ("2026-12-17", "510300"): 987}
+
+    monkeypatch.setattr(sources, "historical_shares", export)
+    monkeypatch.setattr(sources, "tracker_shenzhen_shares", lambda _: pytest.fail("already filled"))
+    run(db, day, count=1)
+    assert downloads == [{(day, "159919"), (day, "510300")}]
+    assert db.execute("""SELECT day,code,value FROM observations WHERE source=? ORDER BY code""",
+                      (storage.HONGLIGU,)).fetchall() == [(day, "159919", 21285216600), (day, "510300", 321)]
+    assert not db.execute("SELECT * FROM pending_sessions").fetchall()
+    calls.clear()
+    run(db, day)
+    assert len(downloads) == 1
+    assert not [row for row in calls if row[1] == "shares"]
+
+
+def test_exchange_failure_and_legacy_tracker_upgrade(market, monkeypatch, capsys):
+    db = sqlite3.connect(":memory:")
+    day = "2026-12-18"
+    run(db, day, count=1)
+    with db:
+        db.execute("""UPDATE observations SET source=?,priority=0,value=21285220000
+                      WHERE day=? AND code='159919' AND metric='shares'""", (storage.TRACKER, day))
+        db.execute("DELETE FROM observations WHERE day=? AND code='510300' AND metric='shares'", (day,))
+
+    def unavailable(*args):
+        raise ConnectionResetError("reset by peer")
+
+    monkeypatch.setattr(sources, "shenzhen_shares", unavailable)
+    monkeypatch.setattr(sources, "shanghai_shares", unavailable)
+    monkeypatch.setattr(sources, "historical_shares", lambda needed: {(day, "159919"): 21285216600, (day, "510300"): 234})
+    run(db, day)
+    assert "159919 2026-12-18" in capsys.readouterr().err
+    assert db.execute("SELECT value FROM observations WHERE source=? ORDER BY code",
+                      (storage.HONGLIGU,)).fetchall() == [(21285216600,), (234,)]
+    assert not db.execute("SELECT day FROM pending_sessions").fetchall()
+
+
+def test_partial_hongligu_and_api_error_leave_only_shenzhen_gaps_for_tracker(market, monkeypatch):
+    db = sqlite3.connect(":memory:")
+    day = "2026-12-18"
+    market[1].update((day, code, "shares") for code in ("159919", "159845", "510300"))
+    calls = []
+
+    def backup(needed):
+        calls.append(needed)
+        yield day, "159845", "shares", 10000
+
+    monkeypatch.setattr(sources, "tracker_shenzhen_shares", backup)
+    monkeypatch.setattr(sources, "historical_shares", lambda needed: {(day, "159919"): 123})
+    run(db, day, count=1)
+    assert calls == [{"159845": {day}}]
+    assert db.execute("SELECT day FROM pending_sessions").fetchall() == [(day,)]
+    assert db.execute("SELECT value FROM observations WHERE source=?", (storage.TRACKER,)).fetchone() == (10000,)
+
+    def unavailable(needed):
+        raise ValueError("bad export")
+
+    monkeypatch.setattr(sources, "historical_shares", unavailable)
+    assert not collect.collect(db, now=datetime.fromisoformat("2026-12-21T07:00:00+08:00"))
+    assert len(calls) == 1
+    assert db.execute("SELECT day FROM pending_sessions").fetchall() == [(day,)]
 
 
 def test_tracker_reads_only_requested_dated_shares(monkeypatch):
@@ -229,6 +305,11 @@ def test_bulk_sources_keep_raw_shares_and_use_beijing_unit_nav_dates(monkeypatch
     rows.append(rows[0])
     with pytest.raises(ValueError, match="重复"):
         sources.historical_shares()
+    assert list(sources.hongligu_shares({("2024-09-20", "510050")})) == [
+        ("2024-09-20", "510050", "shares", 100)]
+    rows[1]["shares"] = 0.25
+    with pytest.raises(ValueError, match="无效份额"):
+        list(sources.hongligu_shares({("2024-09-20", "510050")}))
 
 
 def test_historical_range_validates_before_writing_and_keeps_primary_sources(market, monkeypatch):
@@ -301,5 +382,5 @@ def test_new_shenzhen_funds_share_one_fallback_then_recover(market, monkeypatch)
     missing.clear()
     run(db, "2026-12-21")
     assert not db.execute("SELECT day FROM pending_sessions").fetchall()
-    assert not db.execute("SELECT day FROM observations WHERE priority=0").fetchall()
+    assert not db.execute("SELECT day FROM observations WHERE priority=-2").fetchall()
     assert len(requests) == 1
